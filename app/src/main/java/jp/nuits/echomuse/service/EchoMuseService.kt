@@ -31,6 +31,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -76,6 +77,7 @@ import jp.nuits.muse.protocol.SavedPairing
 import jp.nuits.muse.protocol.ServerHosts
 import jp.nuits.muse.protocol.VoiceCallEvent
 import jp.nuits.muse.protocol.VoicePcmSource
+import jp.nuits.muse.protocol.subscribeChat
 import jp.nuits.muse.rtc.RealtimeVideoCall
 import jp.nuits.muse.rtc.VideoCallEvent
 import jp.nuits.muse.video.AndroidH264SurfaceDecoder
@@ -1049,6 +1051,57 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 val transcriptBuilder = StringBuilder()
                 var readyReceived = false
 
+                /** Adds reply text to the captions and returns what to show. */
+                fun appendTranscript(replyId: String?, text: String): String {
+                    if (replyId != activeRespId) {
+                        activeRespId = replyId
+                        if (transcriptBuilder.isNotEmpty()) transcriptBuilder.append("\n\n")
+                    }
+                    transcriptBuilder.append(sanitizeDisplayText(text))
+                    silenceTimer.reply(transcriptBuilder.takeLast(32).toString())
+                    return transcriptBuilder.toString().takeLast(2400)
+                }
+
+                /** Shows a video call's replies as text. A failure here never affects the call. */
+                suspend fun showVideoCallCaptions(session: LinkSession, callId: String) {
+                    val captions = VideoCallCaptions(callId)
+                    try {
+                        for (attempt in 1..3) {
+                            try {
+                                session.subscribeChat { event ->
+                                    for (update in captions.accept(event)) {
+                                        when (update) {
+                                            CaptionUpdate.Restart -> {
+                                                transcriptBuilder.setLength(0)
+                                                activeRespId = null
+                                            }
+                                            is CaptionUpdate.Append -> {
+                                                // The phase follows the reply audio, which starts slightly after its text.
+                                                val textNow = appendTranscript(update.replyId, update.text)
+                                                _state.update { s ->
+                                                    if (isCallGenActive(callGen) && s.callPhase != CallPhase.IDLE) {
+                                                        s.copy(transcriptText = textNow)
+                                                    } else s
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Log.i(TAG, "Caption stream ended by server (attempt $attempt)")
+                            } catch (_: TimeoutCancellationException) {
+                                Log.w(TAG, "Caption stream did not open (attempt $attempt)")
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Caption stream failed (attempt $attempt): ${e.message}")
+                            }
+                            delay(2_000L)
+                        }
+                    } finally {
+                        Log.i(TAG, "captions: ${captions.summary()}")
+                    }
+                }
+
                 fun buildCall(session: LinkSession, usedPrewarmed: Boolean): RealtimeVoiceCall =
                     RealtimeVoiceCall(
                         session = session,
@@ -1084,14 +1137,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                     }
                                 }
                                 is VoiceCallEvent.TranscriptDelta -> {
-                                    val cleaned = sanitizeDisplayText(ev.text)
-                                    if (ev.responseId != activeRespId) {
-                                        activeRespId = ev.responseId
-                                        if (transcriptBuilder.isNotEmpty()) transcriptBuilder.append("\n\n")
-                                    }
-                                    transcriptBuilder.append(cleaned)
-                                    silenceTimer.reply(transcriptBuilder.takeLast(32).toString())
-                                    val textNow = transcriptBuilder.toString().takeLast(2400)
+                                    val textNow = appendTranscript(ev.responseId, ev.text)
                                     _state.update { s ->
                                         if (isCallGenActive(callGen) && s.callPhase != CallPhase.IDLE) {
                                             s.copy(callPhase = CallPhase.SPEAKING, transcriptText = textNow)
@@ -1143,6 +1189,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 suspend fun runOnSession(session: LinkSession, usedPrewarmed: Boolean) {
                     if (!isCallGenActive(callGen)) return
                     if (useVideoCall) {
+                        val connected = CompletableDeferred<Unit>()
                         val vcall = RealtimeVideoCall(
                             session = session,
                             deviceId = pairing.nodeId,
@@ -1158,6 +1205,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                 when (ev) {
                                     is VideoCallEvent.Connected -> {
                                         readyReceived = true
+                                        connected.complete(Unit)
                                         val elapsed = SystemClock.elapsedRealtime() - callStartMs
                                         Log.i(TAG, "VideoCall READY in ${elapsed}ms via ${ev.transport} (prewarmed=$usedPrewarmed)")
                                         preRollBuffer.muteUntil(SystemClock.elapsedRealtime() + READY_CHIME_MUTE_MS)
@@ -1194,7 +1242,17 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             if (!isCallGenActive(callGen)) return
                             currentVideoCall = vcall
                         }
-                        val reason = vcall.run(pcmSource, track!!)
+                        val reason = coroutineScope {
+                            val captionJob = launch(Dispatchers.IO) {
+                                connected.await()
+                                showVideoCallCaptions(session, vcall.callId)
+                            }
+                            try {
+                                vcall.run(pcmSource, track!!)
+                            } finally {
+                                captionJob.cancel()
+                            }
+                        }
                         Log.i(TAG, "Call finished: $reason")
                     } else {
                         val vcall = buildCall(session, usedPrewarmed)
