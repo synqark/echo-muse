@@ -10,7 +10,7 @@ Amazon Echo Show 5（第2世代 / `C76N8S` / コードネーム `cronos`、Linea
 | `scripts/build_wakeword.py` | SHA-256 検証済みの ESP Component Registry アーカイブを取得し、Android NDK で `armeabi-v7a` 向け `libmuse_wakeword.so` をビルドするスクリプト |
 | `native/opus/muse_opus_jni.c` / `scripts/build_opus.py` | Xiph 公式 `libopus 1.5.2`（SHA-256 検証済み）を Android NDK で `armeabi-v7a` 向け `libmuse_opus.so` としてビルドし、48kHz モノラル 20ms の Opus エンコード／デコードを提供する JNI ブリッジ |
 | `app/src/main/java/jp/nuits/echomuse/protocol/` | BLE Community Pairing v5（`p256-hkdf-sha256-aes-gcm-v1`）、`Noise_XX_25519_AESGCM_SHA256` 多重化トランスポート、Muse Device API（VM 選択・起床・3時間ごとのトークンローテーション）、24kHz PCM16LE リアルタイム音声通話、公式アバター同期（`AvatarSync`：`/api/gadget/identity` からの静止画・状態別 MP4 動画取得・キャッシュ） |
-| `app/src/main/java/jp/nuits/echomuse/rtc/` | リアルタイム動画通話（Thrift Compact JOIN、自己署名 P-256 DTLS ID、ICE-lite STUN UDP/TCP レース、RFC 3711 SRTP/SRTCP、RTP H.264 FU-A/STAP-A 再構成、Opus 双方向音声） |
+| `app/src/main/java/jp/nuits/echomuse/rtc/` | リアルタイム動画通話（Thrift Compact JOIN、自己署名 P-256 DTLS ID、ICE-lite STUN UDP/TCP レース、RFC 3711 SRTP/SRTCP、RTP H.264 FU-A/STAP-A 再構成、Opus 双方向音声、`/chat/subscribe` による返答字幕） |
 | `app/src/main/java/jp/nuits/echomuse/video/` | MediaTek ハードウェア H.264 デコーダー（`MediaCodec` / `OMX.MTK.VIDEO.DECODER.AVC`）を `TextureView` `Surface` へゼロコピー描画するデコーダー |
 | `app/src/main/java/jp/nuits/echomuse/ble/` | Android `BluetoothLeAdvertiser` / `BluetoothGattServer` による `MuseGadgetXXXXXX` BLE ペアリング周辺機器実装 |
 | `app/src/main/java/jp/nuits/echomuse/audio/` | 24kHz モノラル `AudioRecord` / `AudioTrack` 入出力、24kHz PCM 合成チャイム（検知・接続完了・終了）、本体上部マイク遮断ボタン検知 |

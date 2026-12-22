@@ -965,6 +965,17 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 val transcriptBuilder = StringBuilder()
                 var readyReceived = false
 
+                /** Adds reply text to the captions and returns what to show. */
+                fun appendTranscript(replyId: String?, text: String): String {
+                    if (replyId != activeRespId) {
+                        activeRespId = replyId
+                        if (transcriptBuilder.isNotEmpty()) transcriptBuilder.append("\n\n")
+                    }
+                    transcriptBuilder.append(sanitizeDisplayText(text))
+                    silenceTimer.reply(transcriptBuilder.takeLast(32).toString())
+                    return transcriptBuilder.toString().takeLast(2400)
+                }
+
                 fun buildCall(session: LinkSession, usedPrewarmed: Boolean): RealtimeVoiceCall =
                     RealtimeVoiceCall(
                         session = session,
@@ -1000,14 +1011,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                     }
                                 }
                                 is VoiceCallEvent.TranscriptDelta -> {
-                                    val cleaned = sanitizeDisplayText(ev.text)
-                                    if (ev.responseId != activeRespId) {
-                                        activeRespId = ev.responseId
-                                        if (transcriptBuilder.isNotEmpty()) transcriptBuilder.append("\n\n")
-                                    }
-                                    transcriptBuilder.append(cleaned)
-                                    silenceTimer.reply(transcriptBuilder.takeLast(32).toString())
-                                    val textNow = transcriptBuilder.toString().takeLast(2400)
+                                    val textNow = appendTranscript(ev.responseId, ev.text)
                                     _state.update { s ->
                                         if (isCallGenActive(callGen) && s.callPhase != CallPhase.IDLE) {
                                             s.copy(callPhase = CallPhase.SPEAKING, transcriptText = textNow)
@@ -1093,6 +1097,19 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                                 s.copy(liveVideoWidth = ev.width, liveVideoHeight = ev.height)
                                             } else s
                                         }
+                                    }
+                                    is VideoCallEvent.Caption -> {
+                                        // The phase follows the reply audio, which starts slightly after its text.
+                                        val textNow = appendTranscript(ev.replyId, ev.text)
+                                        _state.update { s ->
+                                            if (isCallGenActive(callGen) && s.callPhase != CallPhase.IDLE) {
+                                                s.copy(transcriptText = textNow)
+                                            } else s
+                                        }
+                                    }
+                                    VideoCallEvent.CaptionsRestarted -> {
+                                        transcriptBuilder.setLength(0)
+                                        activeRespId = null
                                     }
                                     is VideoCallEvent.AudioLevel -> {
                                         _state.update { s ->

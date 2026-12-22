@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -59,6 +60,8 @@ sealed class VideoCallEvent {
     data class Connected(val transport: String) : VideoCallEvent()
     data class VideoFrame(val width: Int, val height: Int) : VideoCallEvent()
     data class AudioLevel(val micRms: Int, val speaking: Boolean) : VideoCallEvent()
+    data class Caption(val replyId: String?, val text: String) : VideoCallEvent()
+    data object CaptionsRestarted : VideoCallEvent()
 }
 
 class RtcMediaSession(
@@ -520,6 +523,8 @@ internal class RealtimeVideoCall(
         private const val ECHO_TAIL_MS = 300L
         private const val REPLY_ACTIVITY_RMS = 300
         private const val CATCH_UP_RATE = 3.0
+        private const val CAPTION_ATTEMPTS = 3
+        private const val CAPTION_RETRY_MS = 2_000L
         private val ISO_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
     }
 
@@ -685,6 +690,7 @@ internal class RealtimeVideoCall(
                         done.complete("playback_error")
                     }
                 }
+                val captionJob = launch(Dispatchers.IO) { runCaptions() }
                 val watchJob = launch(Dispatchers.IO) {
                     val mediaLimitMs = (mediaTimeoutSec * 1000).toLong()
                     val overallLimitMs = (overallTimeoutSec * 1000).toLong()
@@ -725,6 +731,7 @@ internal class RealtimeVideoCall(
                     // so closing after the scope would wait for them forever.
                     rtc.close()
                 }
+                captionJob.cancel()
                 inputJob.cancel()
                 playJob.cancel()
                 watchJob.cancel()
@@ -786,6 +793,55 @@ internal class RealtimeVideoCall(
                     }
                 }
             }
+        }
+    }
+
+    /** Shows replies as text. Captions are optional: a failure here never affects the call. */
+    private suspend fun runCaptions() {
+        val captions = VideoCallCaptions(callId)
+        try {
+            for (attempt in 1..CAPTION_ATTEMPTS) {
+                try {
+                    captions.resetStream()
+                    readCaptions(captions)
+                    Log.i(TAG, "Caption stream ended by server (attempt $attempt)")
+                } catch (e: TimeoutCancellationException) {
+                    Log.w(TAG, "Caption stream did not open (attempt $attempt)")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Caption stream failed (attempt $attempt): ${e.message}")
+                }
+                delay(CAPTION_RETRY_MS)
+            }
+        } finally {
+            Log.i(TAG, "captions: ${captions.summary()}")
+        }
+    }
+
+    private suspend fun readCaptions(captions: VideoCallCaptions) {
+        val stream = session.openStreamRequest(
+            method = "POST",
+            path = "/chat/subscribe",
+            headers = listOf(
+                NoiseHeader("Content-Type", "application/json"),
+                NoiseHeader("Accept", "application/x-ndjson"),
+            ),
+        )
+        try {
+            stream.sendBody("{}".toByteArray(Charsets.UTF_8), endBody = true)
+            withTimeout(10_000L) { stream.waitResponse() }
+            while (true) {
+                val chunk = stream.readChunk() ?: return
+                for (update in captions.feed(chunk)) {
+                    when (update) {
+                        is CaptionUpdate.Append -> onEvent(VideoCallEvent.Caption(update.replyId, update.text))
+                        CaptionUpdate.Restart -> onEvent(VideoCallEvent.CaptionsRestarted)
+                    }
+                }
+            }
+        } finally {
+            withContext(NonCancellable) { withTimeoutOrNull(300L) { stream.close() } }
         }
     }
 
