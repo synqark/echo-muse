@@ -20,6 +20,7 @@ class AndroidH264SurfaceDecoder(
 ) : VideoH264Sink {
     companion object {
         private const val TAG = "EchoMuseH264"
+        private const val DROP_LOG_INTERVAL_MS = 5_000L
     }
 
     private val lock = Any()
@@ -30,6 +31,9 @@ class AndroidH264SurfaceDecoder(
     private var lastSps: ByteArray? = null
     private var lastPps: ByteArray? = null
     private var ptsUs = 0L
+    private var acceptingUnits = false
+    private var droppedUnits = 0
+    private var lastDropLogMs = 0L
     private val waitingForKeyframe = AtomicBoolean(true)
     private val firstFrameNotified = AtomicBoolean(false)
     val decodedFrames = AtomicInteger(0)
@@ -45,11 +49,15 @@ class AndroidH264SurfaceDecoder(
         firstFrameNotified.set(false)
     }
 
-    fun resetSession() = synchronized(lock) {
+    /** Clears all decoder state. Units are ignored until a call resets with [accepting] = true. */
+    fun resetSession(accepting: Boolean) = synchronized(lock) {
+        acceptingUnits = accepting
         releaseCodecLocked()
         lastSps = null
         lastPps = null
         ptsUs = 0L
+        droppedUnits = 0
+        lastDropLogMs = 0L
         waitingForKeyframe.set(true)
         firstFrameNotified.set(false)
         decodedFrames.set(0)
@@ -102,10 +110,18 @@ class AndroidH264SurfaceDecoder(
         }
     }
 
+    private fun logDropLocked(reason: String) {
+        droppedUnits += 1
+        val now = System.currentTimeMillis()
+        if (now - lastDropLogMs < DROP_LOG_INTERVAL_MS) return
+        lastDropLogMs = now
+        Log.w(TAG, "Dropping H.264 unit: $reason (dropped=$droppedUnits)")
+    }
+
     override fun writeUnit(accessUnit: ByteArray, size: Pair<Int, Int>?) {
         if (accessUnit.isEmpty()) return
         synchronized(lock) {
-            val surf = surface ?: return
+            if (!acceptingUnits) return
             val nals = RtpCodec.splitAnnexBNals(accessUnit)
             var hasIdr = false
             var spsChanged = false
@@ -128,6 +144,13 @@ class AndroidH264SurfaceDecoder(
                 }
             }
 
+            // Checked after SPS/PPS are cached, so a late surface only has to wait for an IDR.
+            val surf = surface
+            if (surf == null) {
+                logDropLocked("no surface")
+                return
+            }
+
             val parsedSize = size ?: RtpCodec.spsDimensions(accessUnit)
             val targetW = parsedSize?.first ?: configuredWidth.takeIf { it > 0 } ?: 480
             val targetH = parsedSize?.second ?: configuredHeight.takeIf { it > 0 } ?: 480
@@ -136,6 +159,7 @@ class AndroidH264SurfaceDecoder(
                 val sps = lastSps
                 val pps = lastPps
                 if (sps == null || pps == null || !hasIdr) {
+                    logDropLocked("decoder not configured (sps=${sps != null} pps=${pps != null} idr=$hasIdr)")
                     waitingForKeyframe.set(true)
                     return
                 }

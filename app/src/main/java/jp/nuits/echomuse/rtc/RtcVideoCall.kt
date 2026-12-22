@@ -44,6 +44,7 @@ import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 
@@ -80,6 +81,8 @@ class RtcMediaSession(
         private const val CONSENT_INTERVAL_MS = 4_000L
         private const val CONSENT_TIMEOUT_MS = 30_000L
         private const val CHECK_RESPONSE_WINDOW_MS = 5_000L
+        private const val LOSER_PATH_GRACE_MS = 1_000L
+        private const val STATS_INTERVAL_MS = 5_000L
     }
 
     private class MediaPath(
@@ -129,6 +132,12 @@ class RtcMediaSession(
     private var videoDims: Pair<Int, Int>? = null
     private val workerJobs = CopyOnWriteArrayList<Job>()
 
+    private val videoPackets = AtomicInteger(0)
+    private val offPathVideoPackets = AtomicInteger(0)
+    private val srtpFailures = AtomicInteger(0)
+    private val videoUnits = AtomicInteger(0)
+    private val pliSent = AtomicInteger(0)
+
     val lastMediaMs = AtomicLong(System.currentTimeMillis())
     val lastConsentMs = AtomicLong(System.currentTimeMillis())
     @Volatile
@@ -174,18 +183,29 @@ class RtcMediaSession(
         }
 
         val winner = selected
-        for (p in paths) {
-            if (p !== winner) p.close()
-        }
-        paths.clear()
         if (winner != null) {
-            paths.add(winner)
             transportName = winner.kind
             val now = System.currentTimeMillis()
             lastMediaMs.set(now)
             lastConsentMs.set(now)
             sendCheck(winner, nominate = true)
+            // Media may still be arriving on another path until the server handles the nomination.
+            workerJobs.add(scope.launch(Dispatchers.IO) {
+                delay(LOSER_PATH_GRACE_MS)
+                for (p in paths) {
+                    if (p !== winner) {
+                        p.close()
+                        paths.remove(p)
+                    }
+                }
+            })
             workerJobs.add(scope.launch(Dispatchers.IO) { consentLoop() })
+            workerJobs.add(scope.launch(Dispatchers.IO) {
+                while (isActive && !closed.get()) {
+                    delay(STATS_INTERVAL_MS)
+                    logStats()
+                }
+            })
             requestKeyframe()
         }
         Log.i(TAG, "ICE connected via $winnerKind")
@@ -349,7 +369,9 @@ class RtcMediaSession(
             }
             return
         }
-        if (path !== selected || data.size < 12) return
+        // Media is accepted on any candidate path, even before one is selected: SRTP authenticates it,
+        // and the server may send its only IDR burst before ICE selection finishes here.
+        if (data.size < 12) return
         if (RtpCodec.isRtcp(data)) {
             val plainRtcp = try {
                 srtp.unprotectRtcp(data)
@@ -369,9 +391,16 @@ class RtcMediaSession(
         val packet = try {
             RtpCodec.parseRtp(srtp.unprotectRtp(data))
         } catch (_: Exception) {
+            srtpFailures.incrementAndGet()
             return
         }
         lastMediaMs.set(System.currentTimeMillis())
+        if (packet.payloadType == H264_PT) {
+            if (path !== selected) offPathVideoPackets.incrementAndGet()
+            if (videoPackets.incrementAndGet() == 1) {
+                Log.i(TAG, "First video packet via ${path.kind} (seq=${packet.seq}, selected=${selected?.kind})")
+            }
+        }
 
         synchronized(rxLock) {
             if (closed.get()) return
@@ -391,11 +420,14 @@ class RtcMediaSession(
                     onAudio48k(pcm48)
                 }
                 H264_PT -> {
-                    val unit = h264.push(packet)
+                    val units = h264.push(packet)
                     if (h264.needsKeyframe) {
                         requestKeyframe()
                     }
-                    if (unit != null) {
+                    for (unit in units) {
+                        if (videoUnits.incrementAndGet() == 1) {
+                            Log.i(TAG, "First H.264 access unit (${unit.size} bytes)")
+                        }
                         videoDims = RtpCodec.spsDimensions(unit) ?: videoDims
                         onVideoUnit(unit, videoDims)
                     }
@@ -404,15 +436,27 @@ class RtcMediaSession(
         }
     }
 
+    private fun logStats() {
+        val (idr, gaps) = synchronized(rxLock) { h264.idrUnits to h264.lostGaps }
+        Log.i(
+            TAG,
+            "media stats: videoPackets=${videoPackets.get()} offPath=${offPathVideoPackets.get()} " +
+                "srtpFailures=${srtpFailures.get()} units=${videoUnits.get()} idrUnits=$idr " +
+                "lostGaps=$gaps pliSent=${pliSent.get()}",
+        )
+    }
+
     fun requestKeyframe() {
         if (closed.get()) return
+        val path = selected ?: return
         val now = System.currentTimeMillis()
         synchronized(txLock) {
             if (now - lastPliMs < 1000L) return
             lastPliMs = now
             val pli = RtpCodec.buildPli(CLIENT_VIDEO_SSRC, SERVER_VIDEO_SSRC)
             val protectedPli = srtp.protectRtcp(pli)
-            selected?.send(protectedPli)
+            path.send(protectedPli)
+            pliSent.incrementAndGet()
         }
     }
 
@@ -432,6 +476,7 @@ class RtcMediaSession(
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        logStats()
         for (j in workerJobs) j.cancel()
         workerJobs.clear()
         for (p in paths) p.close()
@@ -673,7 +718,13 @@ internal class RealtimeVideoCall(
                     done.complete(hangupRequested.await())
                 }
 
-                val reason = done.await()
+                val reason = try {
+                    done.await()
+                } finally {
+                    // The socket readers are children of this scope and only stop once media is closed,
+                    // so closing after the scope would wait for them forever.
+                    rtc.close()
+                }
                 inputJob.cancel()
                 playJob.cancel()
                 watchJob.cancel()

@@ -1054,7 +1054,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     )
 
                 val useVideoCall = _state.value.videoCallEnabled
-                h264Decoder.resetSession()
+                h264Decoder.resetSession(accepting = true)
 
                 suspend fun runOnSession(session: LinkSession, usedPrewarmed: Boolean) {
                     if (!isCallGenActive(callGen)) return
@@ -1182,7 +1182,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 } catch (_: Exception) {
                 }
                 if (endedAsActiveCall) {
-                    h264Decoder.resetSession()
+                    h264Decoder.resetSession(accepting = false)
                     preRollBuffer.reset()
                     detectorResetRequested.set(true)
                     EarconPlayer.playEndChime()
@@ -1286,7 +1286,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
         preRollBuffer.reset()
         detectorResetRequested.set(true)
-        h264Decoder.resetSession()
+        h264Decoder.resetSession(accepting = false)
 
         _state.update {
             it.copy(

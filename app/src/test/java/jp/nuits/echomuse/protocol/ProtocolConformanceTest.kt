@@ -362,9 +362,8 @@ class ProtocolConformanceTest {
         val fuEnd = byteArrayOf(0x7C, 0x45, 0x33, 0x44)
         val p1 = RtpCodec.parseRtp(RtpCodec.buildRtp(127, 10, 90000L, 201L, fuStart, marker = false))
         val p2 = RtpCodec.parseRtp(RtpCodec.buildRtp(127, 11, 90000L, 201L, fuEnd, marker = true))
-        assertEquals(null, depack.push(p1))
-        val unit = depack.push(p2)
-        assertNotNull(unit)
+        assertTrue(depack.push(p1).isEmpty())
+        val unit = depack.push(p2).single()
         assertFalse(depack.needsKeyframe)
         assertArrayEquals(byteArrayOf(0, 0, 0, 1, 0x65, 0x11, 0x22, 0x33, 0x44), unit)
 

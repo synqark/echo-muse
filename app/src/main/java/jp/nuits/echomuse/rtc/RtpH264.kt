@@ -260,6 +260,9 @@ class H264Depacketizer {
     companion object {
         const val MAX_UNIT_BYTES = 2 * 1024 * 1024
         const val MAX_UNIT_NALS = 256
+
+        /** How many packets past a gap to wait before treating the missing ones as lost. */
+        const val REORDER_WINDOW = 32
     }
 
     private val nals = ArrayList<ByteArray>()
@@ -267,10 +270,52 @@ class H264Depacketizer {
     private var fu: ByteArrayOutputStream? = null
     private var expectedSeq: Int? = null
     private var broken = false
+    private val reorder = HashMap<Int, RtpPacket>()
     var needsKeyframe: Boolean = true
         private set
 
-    fun push(packet: RtpPacket): ByteArray? {
+    /** Completed units that contained an IDR slice. */
+    var idrUnits: Int = 0
+        private set
+
+    /** Times a sequence gap was given up on. */
+    var lostGaps: Int = 0
+        private set
+
+    /**
+     * Restores sequence order, then returns every access unit this packet completed (oldest first).
+     * Late and duplicate packets are ignored.
+     */
+    fun push(packet: RtpPacket): List<ByteArray> {
+        val expected = expectedSeq ?: return listOfNotNull(pushOrdered(packet))
+        if (distance(expected, packet.seq) >= 0x8000) return emptyList()
+
+        val units = ArrayList<ByteArray>(1)
+        reorder.putIfAbsent(packet.seq, packet)
+        drainInOrder(units)
+        // The window is measured in sequence distance, so several losses or one long burst cannot stall it.
+        while (reorder.isNotEmpty()) {
+            val next = expectedSeq ?: break
+            if (reorder.keys.maxOf { distance(next, it) } < REORDER_WINDOW) break
+            val resume = reorder.keys.minByOrNull { distance(next, it) } ?: break
+            lostGaps += 1
+            // pushOrdered() sees the gap and discards the damaged unit.
+            reorder.remove(resume)?.let { pushOrdered(it) }?.let { units.add(it) }
+            drainInOrder(units)
+        }
+        return units
+    }
+
+    private fun drainInOrder(units: MutableList<ByteArray>) {
+        while (true) {
+            val next = reorder.remove(expectedSeq ?: return) ?: return
+            pushOrdered(next)?.let { units.add(it) }
+        }
+    }
+
+    private fun distance(from: Int, to: Int): Int = (to - from) and 0xFFFF
+
+    private fun pushOrdered(packet: RtpPacket): ByteArray? {
         if (expectedSeq != null && packet.seq != expectedSeq) {
             drop()
         }
@@ -294,6 +339,7 @@ class H264Depacketizer {
         if (wasBroken || finishedNals.isEmpty()) return null
         if (finishedNals.any { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 5 }) {
             needsKeyframe = false
+            idrUnits += 1
         }
         if (needsKeyframe) return null
 
